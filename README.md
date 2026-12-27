@@ -121,6 +121,8 @@ overrides are optional, and no Mac model selects a different policy.
 | **Faster slot scheduling** | When every slot is busy, a job now waits in the kernel on a busy slot instead of sleeping for a second and polling. A freed slot is used right away. |
 | **Separate preprocessor locks** | Local preprocessor slots (`--localslots_cpp`) have their own locks, so a job holding a remote slot isn't stuck waiting behind local compiles. |
 | **PCH generation stays local** | Jobs that build a PCH (`-x c++-header`, `-emit-pch`, ...) run on the client automatically. |
+| **Build queue** | `minicc build` and `minicc sync` take an exclusive lock in `$DISTCC_DIR`, so concurrent agents queue instead of racing ninja and the sync, splitting the slot pool or duplicating ccache misses. `--no-lock` skips the queue. |
+| **Shared ccache across directories** | When the CMake compiler launcher is ccache, `minicc` defaults `CCACHE_BASEDIR` to the single project root and `CCACHE_NOHASHDIR=1`, so identical compiles in different build directories or worktrees share cache hits. |
 | **Optional pump mode** | `./configure --disable-pump-mode` now really skips the Python include server, so you can build without setuptools. |
 
 ## Results
@@ -245,9 +247,16 @@ into the project itself. `init` works out:
 - each Mac's logical core count and default slot count: detected cores + 2;
 - this Mac's address as the helper sees it;
 - other build directories to leave out of the sync;
-- whether the build uses ccache. If it does, `CCACHE_PREFIX` is set to
-  distcc. If the build has no compiler launcher at all, `init` prints the
-  `cmake` line that adds one.
+- whether the build uses ccache. If the CMake launcher is ccache,
+  `CCACHE_PREFIX` is set to distcc, and for a single root `CCACHE_BASEDIR` to
+  the project root with `CCACHE_NOHASHDIR=1`, so matching relative layouts
+  can share hits. An external build symlink can leave the worktree name in
+  cache keys. `doctor` flags this layout; try matching in-tree build paths
+  in two fresh checkouts and compare `ccache -s`. Cached debug info can
+  point to the first checkout. Replace `CCACHE_NOHASHDIR=1` with
+  `CCACHE_HASHDIR=1` in the config to keep per-directory debug info; the
+  cache then only hits within one directory in `-g` builds. If the build has
+  no compiler launcher at all, `init` prints the `cmake` line that adds one.
 
 Useful options:
 
@@ -304,7 +313,10 @@ problem it finds:
 - the same SDK and architecture;
 - the roots present on the helper;
 - the daemon running and reachable;
-- ccache wired to distcc;
+- ccache wired to distcc. With a direct ccache launcher and a compilation
+  database, it also flags Clang `-include-pch` calls that may bypass ccache
+  without `time_macros`. Check `ccache -s` before and after a rebuild.
+  Do not enable this globally without reviewing timestamp-dependent code;
 - Homebrew formulae and `/opt/homebrew/include` the same on both.
 
 Mirror mode checks file contents and filesystem lookups before accepting
@@ -337,12 +349,28 @@ minicc build -- my_target    # arguments after -- go to ninja
 minicc test -n 10            # compile 10 random files on the helper and compare with local compiles
 ```
 
-`build` first builds the precompiled headers locally, because the helper
+For plain Ninja builds (targets and optional `-jN`), `build` asks Ninja
+whether anything needs rebuilding before syncing. If nothing does, it
+returns without contacting the mirror. Use `minicc sync` to force a copy.
+For named targets, Ninja's `-t inputs -E` limits header preparation to
+their dependencies. Older Ninja versions without this tool, other options
+and builds without named targets keep the full header pass.
+
+When work remains, `build` first builds the precompiled headers locally, because the helper
 compiles against copies of them. Then it syncs the tree (about 3 s when
 little changed, 11 s for a first copy of 2 GB over Thunderbolt), and runs
 ninja with as many jobs as all the slots together. It accepts `--no-sync`,
 `--no-pch` and `-C DIR`. For Make projects it runs `make` instead (there is
 no PCH step).
+
+`build` and `sync` take an exclusive lock in `$DISTCC_DIR/build.lock` for
+the whole run. Concurrent agents in one checkout would race ninja and the
+mirror sync; in separate worktrees whose configs share that state directory
+they would split the slot pool and compile the same cache misses twice, and
+benchmarks run beside them measure contention. The queue lets one build use
+all slots at a time. While waiting, minicc prints the holder's pid.
+`--no-lock` skips the queue. Other entry points (`mirror-build.sh`,
+`minicc run`) do not take the lock.
 
 For other build commands, use the same environment:
 
@@ -372,8 +400,8 @@ command, so a zero exit status does not prove that every job was mirrored.
 | `helper install\|status\|log\|restart\|stop\|start\|uninstall` | Manage the daemon on the helpers |
 | `doctor` | Check this Mac and the helpers, with fixes |
 | `brew-parity [--apply]` | Compare Homebrew with the helpers; copy missing kegs |
-| `sync` | Copy the tree to the helpers (`distcc --mirror-sync`) |
-| `build [-- NINJA ARGS]` | PCHs, sync, ninja |
+| `sync [--no-lock]` | Copy the tree to the helpers (`distcc --mirror-sync`); queues behind builds |
+| `build [--no-lock] [-- NINJA ARGS]` | PCHs, sync, ninja; queues behind other builds |
 | `test [-n N] [--match TEXT]` | Compile a few files on the helper; compare with local compiles |
 | `show` | Print the config and the environment it gives |
 | `env`, `run CMD`, `shell` | Use that environment for anything else |

@@ -39,7 +39,8 @@ Commands:
   run CMD...   run a command with that environment
   shell        start a shell with that environment
   sync         copy the tree to the helpers (distcc --mirror-sync)
-  build        build PCHs, sync, then run ninja (or make)
+  build        build PCHs, sync, then run ninja (or make); build and sync
+               queue behind other minicc builds on this machine
   test         compile a few files through the mirror and compare the
                objects with local compiles
   doctor       check the setup on this machine and the helpers
@@ -52,6 +53,8 @@ Run "minicc COMMAND --help" for the options of each command.
 """
 
 import argparse
+import contextlib
+import fcntl
 import glob
 import json
 import os
@@ -249,6 +252,24 @@ class Helper:
         return "%s:%d/%d,mirror" % (self.addr, self.port, self.jobs)
 
 
+def merge_env(base, updates):
+    """@p base updated with @p updates, resolving ccache's hash-dir env.
+
+    ccache's boolean env vars cannot express false, so if both forms are
+    set the winner depends on environ order.  Explicit updates win over
+    @p base; when both come from the same source, HASHDIR (correct debug
+    paths) wins over NOHASHDIR."""
+    e = dict(base)
+    e.update(updates)
+    if "CCACHE_HASHDIR" in updates:
+        e.pop("CCACHE_NOHASHDIR", None)
+    elif "CCACHE_NOHASHDIR" in updates:
+        e.pop("CCACHE_HASHDIR", None)
+    elif "CCACHE_HASHDIR" in e and "CCACHE_NOHASHDIR" in e:
+        e.pop("CCACHE_NOHASHDIR", None)
+    return e
+
+
 class Config:
     def __init__(self, path):
         self.path = path
@@ -284,6 +305,9 @@ class Config:
             self.pathmap = ""
         self.extra_env = {k: val for k, val in v.items()
                           if k not in KNOWN_KEYS and k != "ROOT"}
+        # The compiler launcher decides whether ccache defaults apply.
+        self.launcher = cmake_launcher(self.build_dir) \
+            if self.build_dir else None
         if not self.roots:
             die("%s: ROOTS is not set" % path)
         if not self.helpers:
@@ -325,12 +349,27 @@ class Config:
         if self.rsh:
             e["DISTCC_MIRROR_RSH"] = self.rsh
         e.update(self.extra_env)
+        # ccache's boolean env vars cannot express false: if both forms are
+        # set, which wins depends on environ order.  HASHDIR (correct debug
+        # paths) wins over NOHASHDIR.
+        if "CCACHE_HASHDIR" in e:
+            e.pop("CCACHE_NOHASHDIR", None)
+        if is_ccache_launcher(self.launcher):
+            # Share ccache hits across build directories and worktrees:
+            # relative paths hash the same, and (unless the build sets
+            # -fdebug-prefix-map) the build directory is not hashed into
+            # debug builds.  Explicit config keys or the environment win.
+            if (len(self.roots) == 1 and "CCACHE_BASEDIR" not in e
+                    and "CCACHE_BASEDIR" not in os.environ
+                    and ccache_basedir_ok(self.roots[0], self.build_dir)):
+                e["CCACHE_BASEDIR"] = self.roots[0]
+            if not any(k in e or k in os.environ for k in
+                       ("CCACHE_NOHASHDIR", "CCACHE_HASHDIR")):
+                e["CCACHE_NOHASHDIR"] = "1"
         return e
 
     def full_env(self):
-        e = dict(os.environ)
-        e.update(self.env())
-        return e
+        return merge_env(os.environ, self.env())
 
 
 def all_config_paths():
@@ -671,11 +710,42 @@ def cmake_launcher(build_dir):
     cache = os.path.join(build_dir, "CMakeCache.txt")
     if not os.path.exists(cache):
         return None
-    with open(cache, errors="replace") as f:
-        for line in f:
-            if line.startswith("CMAKE_CXX_COMPILER_LAUNCHER:"):
-                return line.split("=", 1)[1].strip()
+    try:
+        with open(cache, errors="replace") as f:
+            for line in f:
+                if line.startswith("CMAKE_CXX_COMPILER_LAUNCHER:"):
+                    return line.split("=", 1)[1].strip()
+    except OSError:
+        return None
     return ""
+
+
+def is_ccache_launcher(launcher):
+    """Is @p launcher ccache?  CMake splits the value on ';' into commands;
+    do not match sccache, whose name also contains it."""
+    if not launcher:
+        return False
+    for part in launcher.split(";"):
+        try:
+            words = shlex.split(part)
+        except ValueError:
+            words = part.split()
+        if any(os.path.basename(w) == "ccache" for w in words):
+            return True
+    return False
+
+
+def ccache_basedir_ok(root, build_dir):
+    """Would ccache's relative paths from the physical build dir still
+    name the same files from the logical build dir the helper has?  False
+    for a symlinked build dir whose depth differs from the logical one."""
+    if not build_dir:
+        return True
+    physical = os.path.realpath(build_dir)
+    if physical == build_dir:
+        return True
+    rel = os.path.relpath(root, physical)
+    return os.path.normpath(os.path.join(build_dir, rel)) == root
 
 
 def cmd_init(args):
@@ -764,8 +834,12 @@ def cmd_init(args):
         env[k] = v
     launcher = cmake_launcher(build)
     notes = []
-    if launcher and "ccache" in launcher and "CCACHE_PREFIX" not in env:
-        env["CCACHE_PREFIX"] = os.path.join(prefix, "bin", "distcc")
+    if is_ccache_launcher(launcher):
+        env.setdefault("CCACHE_PREFIX", os.path.join(prefix, "bin", "distcc"))
+        if ccache_basedir_ok(root, build):
+            env.setdefault("CCACHE_BASEDIR", root)
+        if not any(k in env for k in ("CCACHE_NOHASHDIR", "CCACHE_HASHDIR")):
+            env["CCACHE_NOHASHDIR"] = "1"
     elif launcher == "":
         notes.append("The build has no compiler launcher.  Reconfigure it "
                      "with\n    cmake -DCMAKE_C_COMPILER_LAUNCHER=distcc "
@@ -799,6 +873,19 @@ def cmd_init(args):
     ]
     if env:
         lines += ["", "# Exported to the build:"]
+        if is_ccache_launcher(launcher):
+            if "CCACHE_BASEDIR" in env:
+                lines += [
+                    "# CCACHE_BASEDIR shares ccache hits across build",
+                    "# directories and worktrees.",
+                ]
+            if "CCACHE_NOHASHDIR" in env:
+                lines += [
+                    "# CCACHE_NOHASHDIR shares hits across worktrees in -g",
+                    "# builds; replace it with CCACHE_HASHDIR=1 to keep",
+                    "# per-directory debug info (cross-directory hits then",
+                    "# miss in -g builds).",
+                ]
         lines += ["%s=%s" % (k, tilde(v) if re.match(r"^[\w@%+=:,./~-]*$",
                                                    tilde(v))
                              else shlex.quote(v)) for k, v in env.items()]
@@ -837,7 +924,12 @@ def cmd_show(args):
 
 def cmd_env(args):
     cfg = load_config(args)
-    for k, v in cfg.env().items():
+    env = cfg.env()
+    merged = merge_env(os.environ, env)
+    for key in ("CCACHE_HASHDIR", "CCACHE_NOHASHDIR"):
+        if key in os.environ and key not in merged:
+            print("unset %s" % key)
+    for k, v in env.items():
         if k == "PATH":
             print('export PATH=%s:"$PATH"' % shlex.quote(cfg.bindir()))
         else:
@@ -867,6 +959,53 @@ def cmd_shell(args):
 
 # ---------------------------------------------------------------- sync/build
 
+@contextlib.contextmanager
+def build_queue(cfg, enabled=True):
+    """Serialize builds and syncs on this machine's distcc pool.
+
+    Concurrent builds in one checkout race ninja and the mirror sync; in
+    separate worktrees they split the slot pool and compile the same cache
+    misses twice.  The lock lives in DISTCC_DIR beside distcc's own slot
+    locks, so configs that share a pool queue behind each other."""
+    if not enabled:
+        yield
+        return
+    distcc_dir = cfg.full_env().get("DISTCC_DIR") or \
+        os.path.join(HOME, ".minicc")
+    path = os.path.join(distcc_dir, "build.lock")
+    fd = None
+    try:
+        try:
+            os.makedirs(distcc_dir, exist_ok=True)
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+        except OSError as e:
+            info("minicc: cannot use build queue %s: %s"
+                 % (tilde(path), e))
+            yield
+            return
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            holder = ""
+            try:
+                with open(path) as f:
+                    holder = f.read().strip()
+            except OSError:
+                pass
+            who = "another build is running"
+            if holder.split() and holder.split()[0].isdigit():
+                who = "another build is running (pid %s)" % holder.split()[0]
+            info("minicc: %s; waiting for it to finish..." % who)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, ("%d\n" % os.getpid()).encode())
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def do_sync(cfg, hosts=()):
     if not os.path.exists(cfg.distcc()):
         die("%s is missing; run minicc install" % cfg.distcc())
@@ -878,12 +1017,21 @@ def do_sync(cfg, hosts=()):
 
 def cmd_sync(args):
     cfg = load_config(args)
-    step("Syncing to %s" % (" ".join(args.host)
-                            or " ".join(h.ssh for h in cfg.helpers)))
-    do_sync(cfg, args.host)
+    with build_queue(cfg, not getattr(args, "no_lock", False)):
+        step("Syncing to %s" % (" ".join(args.host)
+                                or " ".join(h.ssh for h in cfg.helpers)))
+        do_sync(cfg, args.host)
 
 
-def pch_targets(build_dir, env):
+def pch_targets(build_dir, env, targets=()):
+    if targets:
+        # Ask Ninja for the transitive inputs, including implicit and
+        # order-only edges. Older Ninja versions lack inputs or -E.
+        r = subprocess.run(["ninja", "-C", build_dir, "-t", "inputs", "-E"]
+                           + targets, capture_output=True, text=True, env=env)
+        if r.returncode == 0 and not r.stderr:
+            return [p for p in r.stdout.splitlines()
+                    if p.endswith((".pch", ".gch"))]
     r = subprocess.run(["ninja", "-C", build_dir, "-t", "targets", "all"],
                        capture_output=True, text=True, env=env)
     out = []
@@ -904,27 +1052,43 @@ def cmd_build(args):
     ninja = os.path.exists(os.path.join(build, "build.ninja"))
     if not ninja and not os.path.exists(os.path.join(build, "Makefile")):
         die("no build.ninja or Makefile in %s" % build)
-    t0 = time.time()
-    if ninja and not args.no_pch:
-        pchs = pch_targets(build, env)
-        if pchs:
-            # The helpers compile against copies of the PCHs, so they are
-            # built (locally) and synced before anything else.
-            step("Building %d precompiled headers" % len(pchs))
-            run(["ninja", "-C", build] + pchs, env=env)
-    if not args.no_sync:
-        step("Syncing to %s" % " ".join(h.ssh for h in cfg.helpers))
-        do_sync(cfg)
-    t1 = time.time()
-    has_j = any(a.startswith("-j") for a in rest)
-    jobs = [] if has_j else ["-j%d" % cfg.total_jobs()]
-    tool = ["ninja", "-C", build] if ninja else ["make", "-C", build]
-    step("Building (%s)" % (" ".join(jobs + rest) or "all"))
-    r = subprocess.run(tool + jobs + rest, env=env)
-    t2 = time.time()
-    info("\nminicc: preparation %.1fs, build %.1fs, total %.1fs"
-         % (t1 - t0, t2 - t1, t2 - t0))
-    sys.exit(r.returncode)
+    with build_queue(cfg, not getattr(args, "no_lock", False)):
+        t0 = time.time()
+        # Never reinterpret tool modes or options that may take arguments.
+        targets = [a for a in rest if not re.fullmatch(r"-j[0-9]+", a)]
+        if ninja and not any(a.startswith("-") for a in targets):
+            if not args.no_sync:
+                # Probe inside the lock: a previous build may just have
+                # produced everything. Only an unambiguous clean result
+                # can bypass both the local PCH pass and the network.
+                probe = subprocess.run(["ninja", "-n"] + rest, cwd=build,
+                                       capture_output=True, env=env)
+                if (probe.returncode == 0 and not probe.stderr and
+                        probe.stdout.strip() == b"ninja: no work to do."):
+                    info("ninja: no work to do; skipping mirror sync.")
+                    return
+        else:
+            targets = []
+        if ninja and not args.no_pch:
+            pchs = pch_targets(build, env, targets)
+            if pchs:
+                # The helpers compile against copies of the PCHs, so they
+                # are built (locally) and synced before anything else.
+                step("Building %d precompiled headers" % len(pchs))
+                run(["ninja", "-C", build, "--"] + pchs, env=env)
+        if not args.no_sync:
+            step("Syncing to %s" % " ".join(h.ssh for h in cfg.helpers))
+            do_sync(cfg)
+        t1 = time.time()
+        has_j = any(a.startswith("-j") for a in rest)
+        jobs = [] if has_j else ["-j%d" % cfg.total_jobs()]
+        tool = ["ninja", "-C", build] if ninja else ["make", "-C", build]
+        step("Building (%s)" % (" ".join(jobs + rest) or "all"))
+        r = subprocess.run(tool + jobs + rest, env=env)
+        t2 = time.time()
+        info("\nminicc: preparation %.1fs, build %.1fs, total %.1fs"
+             % (t1 - t0, t2 - t1, t2 - t0))
+        sys.exit(r.returncode)
 
 
 # ---------------------------------------------------------------- test
@@ -1100,6 +1264,36 @@ def cmd_test(args):
 
 # ---------------------------------------------------------------- doctor
 
+def check_ccache_pch(cfg, rep):
+    """Check potential Clang PCH misses without relaxing cache correctness."""
+    launcher = cfg.launcher.split(";")[0]
+    if os.path.basename(launcher) != "ccache":
+        return
+    db = os.path.join(cfg.build_dir, "compile_commands.json")
+    try:
+        with open(db, errors="replace") as f:
+            if not any("-include-pch" in line for line in f):
+                return
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        rep.warn("cannot check PCH usage: %s" % e)
+        return
+    try:
+        r = subprocess.run([launcher, "--get-config", "sloppiness"],
+                           cwd=cfg.build_dir, env=cfg.full_env(),
+                           capture_output=True, text=True)
+    except OSError as e:
+        rep.warn("cannot check ccache PCH settings: %s" % e)
+        return
+    if r.returncode:
+        rep.warn("cannot read ccache sloppiness; check ccache -s")
+    elif "time_macros" not in re.split(r"[,\s]+", r.stdout):
+        rep.warn("Clang -include-pch calls may bypass ccache",
+                 "check ccache -s after a rebuild; review __TIME__ and "
+                 "__DATE__ users before allowing time_macros")
+
+
 def cmd_doctor(args):
     cfg = load_config(args)
     rep = Report()
@@ -1139,7 +1333,14 @@ def cmd_doctor(args):
                          "use distcc", "cmake -DCMAKE_C_COMPILER_LAUNCHER="
                          "distcc -DCMAKE_CXX_COMPILER_LAUNCHER=distcc "
                          + tilde(b))
-            elif "ccache" in launcher:
+            elif is_ccache_launcher(launcher):
+                if len(cfg.roots) == 1 and not under(
+                        os.path.realpath(b), os.path.realpath(cfg.roots[0])):
+                    rep.warn("physical build directory is outside the source "
+                             "root; cache keys may include the worktree name",
+                             "compare ccache -s with matching in-tree build "
+                             "directories before moving any existing build")
+                check_ccache_pch(cfg, rep)
                 cp = cfg.extra_env.get("CCACHE_PREFIX")
                 if not cp:
                     rep.warn("the build uses ccache but CCACHE_PREFIX is not "
@@ -1613,6 +1814,8 @@ def main():
 
     s = sub.add_parser("sync", help="copy the tree to the helpers")
     s.add_argument("host", nargs="*", help="ssh names (default: all)")
+    s.add_argument("--no-lock", action="store_true",
+                   help="do not queue behind another build or sync")
     s.set_defaults(fn=cmd_sync)
 
     s = sub.add_parser("build", help="build PCHs, sync, then ninja")
@@ -1620,6 +1823,8 @@ def main():
                    help="build directory (default: BUILD_DIR)")
     s.add_argument("--no-sync", action="store_true")
     s.add_argument("--no-pch", action="store_true")
+    s.add_argument("--no-lock", action="store_true",
+                   help="do not queue behind another build or sync")
     s.add_argument("ninja_args", nargs=argparse.REMAINDER,
                    help="passed to ninja (e.g. a target, -j8)")
     s.set_defaults(fn=cmd_build)
