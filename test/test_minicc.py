@@ -2,10 +2,12 @@
 """Regression tests for mirror CLI failures, capacity detection and builds."""
 
 import contextlib
+import fcntl
 import io
 import os
 from pathlib import Path
 import runpy
+import select
 import subprocess
 import tempfile
 import types
@@ -125,18 +127,20 @@ class MirrorCapacity(unittest.TestCase):
         self.globals = self.command.__globals__
 
     def init(self, main_cores=8, remote_cores="20", local_jobs=None,
-             helper="render-node", client_addr=""):
+             helper="render-node", client_addr="", launcher=None,
+             settings=()):
         args = types.SimpleNamespace(
             root=str(self.root), build="build", name="project", force=True,
             helper=[helper], port=None, local_jobs=local_jobs,
-            client_addr=client_addr, exclude=[], extra=[], prefix=None, set=[])
+            client_addr=client_addr, exclude=[], extra=[], prefix=None,
+            set=list(settings))
         reply = "ncpu=%s\nclient=198.51.100.1\n" % remote_cores
         response = subprocess.CompletedProcess([], 0, reply, "")
         output = io.StringIO()
         with mock.patch.dict(self.globals,
                              config_path_for=lambda _: str(self.path),
                              ssh_hostname=lambda _: "198.51.100.2",
-                             cmake_launcher=lambda _: None), \
+                             cmake_launcher=lambda _: launcher), \
                 mock.patch.object(os, "cpu_count", return_value=main_cores), \
                 mock.patch.dict(self.globals, remote=mock.Mock(
                     return_value=response)), \
@@ -221,7 +225,8 @@ class MirrorCapacity(unittest.TestCase):
     def test_build_uses_combined_capacity_and_respects_override(self):
         (self.root / "build" / "build.ninja").touch()
         config = types.SimpleNamespace(
-            build_dir=str(self.root / "build"), full_env=lambda: {},
+            build_dir=str(self.root / "build"),
+            full_env=lambda: {"DISTCC_DIR": str(self.root / ".minicc")},
             total_jobs=lambda: 34)
         command = self.namespace["cmd_build"]
         for extra, expected in (([], ["-j34"]),
@@ -238,6 +243,184 @@ class MirrorCapacity(unittest.TestCase):
                 self.assertEqual(exit_.exception.code, 0)
                 self.assertEqual(run.call_args.args[0],
                                  ["ninja", "-C", config.build_dir] + expected)
+        self.assertTrue((self.root / ".minicc" / "build.lock").exists())
+
+    def test_ccache_project_gets_sharing_defaults(self):
+        status, output, _ = self.init(
+            launcher="/opt/homebrew/bin/ccache")
+        self.assertEqual(status, 0, output)
+        text = self.path.read_text()
+        self.assertIn("CCACHE_PREFIX=%s/bin/distcc"
+                      % self.namespace["tilde"](self.namespace["DEFAULT_PREFIX"]),
+                      text)
+        self.assertIn("CCACHE_BASEDIR=%s" % self.root, text)
+        self.assertIn("CCACHE_NOHASHDIR=1", text)
+        self.assertIn("CCACHE_HASHDIR=1", text)   # the comment
+        config = self.namespace["Config"](str(self.path))
+        self.assertEqual(config.env()["CCACHE_BASEDIR"], str(self.root))
+        self.assertEqual(config.env()["CCACHE_NOHASHDIR"], "1")
+
+    def test_ccache_explicit_settings_are_not_overridden(self):
+        status, output, _ = self.init(
+            launcher="ccache", settings=[
+                "CCACHE_BASEDIR=/somewhere/else", "CCACHE_HASHDIR=1"])
+        self.assertEqual(status, 0, output)
+        config = self.namespace["Config"](str(self.path))
+        self.assertEqual(config.env()["CCACHE_BASEDIR"], "/somewhere/else")
+        self.assertEqual(config.env()["CCACHE_HASHDIR"], "1")
+        self.assertNotIn("CCACHE_NOHASHDIR", config.env())
+
+
+class CcacheConfig(unittest.TestCase):
+    """ccache sharing defaults derived from the build's compiler launcher."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="minicc-ccache-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.project = self.root / "wt"
+        self.build = self.project / "build"
+        self.build.mkdir(parents=True)
+        self.path = self.root / "project.conf"
+        self.namespace = runpy.run_path(str(TOOL))
+
+    def config(self, extra="", launcher="/opt/homebrew/bin/ccache"):
+        if launcher is not None:
+            (self.build / "CMakeCache.txt").write_text(
+                "CMAKE_CXX_COMPILER_LAUNCHER:STRING=%s\n" % launcher)
+        self.path.write_text(
+            "ROOTS=%s\nBUILD_DIR=%s\nHELPERS=node=198.51.100.2/4\n"
+            "LOCAL_JOBS=3\n%s" % (self.project, self.build, extra))
+        return self.namespace["Config"](str(self.path))
+
+    def clean_env(self):
+        return {k: v for k, v in os.environ.items()
+                if not k.startswith("CCACHE_")}
+
+    def test_defaults_share_hits_across_directories_and_worktrees(self):
+        with mock.patch.dict(os.environ, self.clean_env(), clear=True):
+            env = self.config().env()
+        self.assertEqual(env["CCACHE_BASEDIR"], str(self.project))
+        self.assertEqual(env["CCACHE_NOHASHDIR"], "1")
+
+    def test_explicit_config_and_environment_win(self):
+        with mock.patch.dict(os.environ, self.clean_env(), clear=True):
+            env = self.config("CCACHE_BASEDIR=/elsewhere\n"
+                              "CCACHE_HASHDIR=1\n").env()
+        self.assertEqual(env["CCACHE_BASEDIR"], "/elsewhere")
+        self.assertEqual(env["CCACHE_HASHDIR"], "1")
+        self.assertNotIn("CCACHE_NOHASHDIR", env)
+        with mock.patch.dict(os.environ, dict(self.clean_env(),
+                                              CCACHE_BASEDIR="/env",
+                                              CCACHE_HASHDIR="1"), clear=True):
+            env = self.config().env()
+        self.assertNotIn("CCACHE_BASEDIR", env)
+        self.assertNotIn("CCACHE_NOHASHDIR", env)
+
+    def test_multiple_roots_skip_basedir_but_keep_nohashdir(self):
+        with mock.patch.dict(os.environ, self.clean_env(), clear=True):
+            cfg = self.config()
+            cfg.roots.append(str(self.root / "other"))
+            env = cfg.env()
+        self.assertNotIn("CCACHE_BASEDIR", env)
+        self.assertEqual(env["CCACHE_NOHASHDIR"], "1")
+
+    def test_without_ccache_launcher_no_defaults(self):
+        with mock.patch.dict(os.environ, self.clean_env(), clear=True):
+            env = self.config(launcher=None).env()
+        self.assertNotIn("CCACHE_BASEDIR", env)
+        self.assertNotIn("CCACHE_NOHASHDIR", env)
+
+    def test_sccache_is_not_ccache(self):
+        with mock.patch.dict(os.environ, self.clean_env(), clear=True):
+            env = self.config(launcher="sccache").env()
+        self.assertNotIn("CCACHE_BASEDIR", env)
+        self.assertNotIn("CCACHE_NOHASHDIR", env)
+
+    def test_symlinked_build_dir_with_other_depth_skips_basedir(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as d:
+            base = Path(d).resolve()
+            project = base / "a" / "b" / "c" / "wt"
+            project.mkdir(parents=True)
+            real = base / "phys"        # shallower than the logical path
+            real.mkdir()
+            (real / "CMakeCache.txt").write_text(
+                "CMAKE_CXX_COMPILER_LAUNCHER:STRING=ccache\n")
+            link = project / "build-link"
+            link.symlink_to(real)
+            self.path.write_text(
+                "ROOTS=%s\nBUILD_DIR=%s\nHELPERS=node=198.51.100.2/4\n"
+                "LOCAL_JOBS=3\n" % (project, link))
+            with mock.patch.dict(os.environ, self.clean_env(), clear=True):
+                env = self.namespace["Config"](str(self.path)).env()
+        self.assertNotIn("CCACHE_BASEDIR", env)
+        self.assertEqual(env["CCACHE_NOHASHDIR"], "1")
+
+
+class BuildQueue(unittest.TestCase):
+    """build and sync serialize on DISTCC_DIR/build.lock."""
+
+    CHILD = r'''
+import runpy
+import sys
+namespace = runpy.run_path(sys.argv[1])
+class Config:
+    def full_env(self):
+        return {"DISTCC_DIR": sys.argv[2]}
+print("START", flush=True)
+with namespace["build_queue"](Config()):
+    print("ACQUIRED", flush=True)
+'''
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="minicc-queue-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.state = self.root / ".minicc"
+        self.state.mkdir()
+        self.lock = self.state / "build.lock"
+        self.namespace = runpy.run_path(str(TOOL))
+        self.cfg = types.SimpleNamespace(
+            full_env=lambda: {"DISTCC_DIR": str(self.state)})
+
+    def hold_lock(self, pid):
+        fd = os.open(str(self.lock), os.O_RDWR | os.O_CREAT, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        os.write(fd, ("%d\n" % pid).encode())
+        return fd
+
+    def test_waits_for_running_build_and_reports_its_pid(self):
+        fd = self.hold_lock(4242)
+        try:
+            child = subprocess.Popen(
+                [os.sys.executable, "-c", self.CHILD, str(TOOL),
+                 str(self.state)],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            self.addCleanup(child.wait, 5)
+            self.addCleanup(child.stdout.close)
+            self.assertEqual(child.stdout.readline().strip(), "START")
+            waiting = child.stdout.readline()
+            self.assertIn("another build is running (pid 4242)", waiting)
+            ready, _, _ = select.select([child.stdout], [], [], 0.3)
+            self.assertEqual(ready, [])
+        finally:
+            os.ftruncate(fd, 0)
+            os.close(fd)
+        self.assertEqual(child.stdout.readline().strip(), "ACQUIRED")
+        self.assertEqual(child.wait(timeout=5), 0)
+        self.assertTrue(self.lock.read_text().split()[0].isdigit())
+
+    def test_disabled_queue_does_not_wait(self):
+        fd = self.hold_lock(4242)
+        try:
+            entered = []
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                with self.namespace["build_queue"](self.cfg, enabled=False):
+                    entered.append(True)
+            self.assertEqual(entered, [True])
+            self.assertEqual(out.getvalue(), "")
+        finally:
+            os.close(fd)
 
 
 class MirrorBuildScript(unittest.TestCase):
