@@ -712,14 +712,18 @@ def cmake_launcher(build_dir):
 
 
 def is_ccache_launcher(launcher):
-    """Is @p launcher ccache?  (Not sccache, whose name also contains it.)"""
+    """Is @p launcher ccache?  CMake splits the value on ';' into commands;
+    do not match sccache, whose name also contains it."""
     if not launcher:
         return False
-    try:
-        words = shlex.split(launcher)
-    except ValueError:
-        words = launcher.split()
-    return any(os.path.basename(w) == "ccache" for w in words)
+    for part in launcher.split(";"):
+        try:
+            words = shlex.split(part)
+        except ValueError:
+            words = part.split()
+        if any(os.path.basename(w) == "ccache" for w in words):
+            return True
+    return False
 
 
 def ccache_basedir_ok(root, build_dir):
@@ -911,7 +915,12 @@ def cmd_show(args):
 
 def cmd_env(args):
     cfg = load_config(args)
-    for k, v in cfg.env().items():
+    env = cfg.env()
+    for key, opposite in (("CCACHE_HASHDIR", "CCACHE_NOHASHDIR"),
+                          ("CCACHE_NOHASHDIR", "CCACHE_HASHDIR")):
+        if key in env and opposite in os.environ:
+            print("unset %s" % opposite)
+    for k, v in env.items():
         if k == "PATH":
             print('export PATH=%s:"$PATH"' % shlex.quote(cfg.bindir()))
         else:

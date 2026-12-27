@@ -335,6 +335,20 @@ class CcacheConfig(unittest.TestCase):
         self.assertEqual(full["CCACHE_NOHASHDIR"], "1")
         self.assertNotIn("CCACHE_HASHDIR", full)
 
+    def test_env_output_unsets_conflicting_hashdir(self):
+        with mock.patch.dict(os.environ, dict(self.clean_env(),
+                                              CCACHE_NOHASHDIR="1"), clear=True):
+            cfg = self.config("CCACHE_HASHDIR=1\n")
+            command = self.namespace["cmd_env"]
+            out = io.StringIO()
+            with mock.patch.dict(command.__globals__,
+                                 load_config=lambda _: cfg), \
+                    contextlib.redirect_stdout(out):
+                command(types.SimpleNamespace())
+        text = out.getvalue()
+        self.assertIn("unset CCACHE_NOHASHDIR", text)
+        self.assertIn("export CCACHE_HASHDIR=1", text)
+
     def test_multiple_roots_skip_basedir_but_keep_nohashdir(self):
         with mock.patch.dict(os.environ, self.clean_env(), clear=True):
             cfg = self.config()
@@ -354,6 +368,12 @@ class CcacheConfig(unittest.TestCase):
             env = self.config(launcher="sccache").env()
         self.assertNotIn("CCACHE_BASEDIR", env)
         self.assertNotIn("CCACHE_NOHASHDIR", env)
+
+    def test_cmake_semicolon_launcher_list_matches_ccache(self):
+        with mock.patch.dict(os.environ, self.clean_env(), clear=True):
+            env = self.config(launcher="ccache;distcc").env()
+        self.assertEqual(env["CCACHE_BASEDIR"], str(self.project))
+        self.assertEqual(env["CCACHE_NOHASHDIR"], "1")
 
     def test_symlinked_build_dir_with_other_depth_skips_basedir(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as d:
