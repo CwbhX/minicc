@@ -916,10 +916,12 @@ def cmd_show(args):
 def cmd_env(args):
     cfg = load_config(args)
     env = cfg.env()
-    for key, opposite in (("CCACHE_HASHDIR", "CCACHE_NOHASHDIR"),
-                          ("CCACHE_NOHASHDIR", "CCACHE_HASHDIR")):
-        if key in env and opposite in os.environ:
-            print("unset %s" % opposite)
+    merged = dict(os.environ)
+    merged.update(env)
+    if "CCACHE_HASHDIR" in merged and "CCACHE_NOHASHDIR" in os.environ:
+        print("unset CCACHE_NOHASHDIR")
+    elif "CCACHE_NOHASHDIR" in merged and "CCACHE_HASHDIR" in os.environ:
+        print("unset CCACHE_HASHDIR")
     for k, v in env.items():
         if k == "PATH":
             print('export PATH=%s:"$PATH"' % shlex.quote(cfg.bindir()))
