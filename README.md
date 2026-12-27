@@ -249,8 +249,11 @@ into the project itself. `init` works out:
 - other build directories to leave out of the sync;
 - whether the build uses ccache. If the CMake launcher is ccache,
   `CCACHE_PREFIX` is set to distcc, and for a single root `CCACHE_BASEDIR` to
-  the project root with `CCACHE_NOHASHDIR=1`, so hits are shared across build
-  directories and worktrees. Replace `CCACHE_NOHASHDIR=1` with
+  the project root with `CCACHE_NOHASHDIR=1`, so matching relative layouts
+  can share hits. An external build symlink can leave the worktree name in
+  cache keys. `doctor` flags this layout; try matching in-tree build paths
+  in two fresh checkouts and compare `ccache -s`. Cached debug info can
+  point to the first checkout. Replace `CCACHE_NOHASHDIR=1` with
   `CCACHE_HASHDIR=1` in the config to keep per-directory debug info; the
   cache then only hits within one directory in `-g` builds. If the build has
   no compiler launcher at all, `init` prints the `cmake` line that adds one.
@@ -310,7 +313,10 @@ problem it finds:
 - the same SDK and architecture;
 - the roots present on the helper;
 - the daemon running and reachable;
-- ccache wired to distcc;
+- ccache wired to distcc. With a direct ccache launcher and a compilation
+  database, it also flags Clang `-include-pch` calls that may bypass ccache
+  without `time_macros`. Check `ccache -s` before and after a rebuild.
+  Do not enable this globally without reviewing timestamp-dependent code;
 - Homebrew formulae and `/opt/homebrew/include` the same on both.
 
 Mirror mode checks file contents and filesystem lookups before accepting
@@ -343,7 +349,14 @@ minicc build -- my_target    # arguments after -- go to ninja
 minicc test -n 10            # compile 10 random files on the helper and compare with local compiles
 ```
 
-`build` first builds the precompiled headers locally, because the helper
+For plain Ninja builds (targets and optional `-jN`), `build` asks Ninja
+whether anything needs rebuilding before syncing. If nothing does, it
+returns without contacting the mirror. Use `minicc sync` to force a copy.
+For named targets, Ninja's `-t inputs -E` limits header preparation to
+their dependencies. Older Ninja versions without this tool, other options
+and builds without named targets keep the full header pass.
+
+When work remains, `build` first builds the precompiled headers locally, because the helper
 compiles against copies of them. Then it syncs the tree (about 3 s when
 little changed, 11 s for a first copy of 2 GB over Thunderbolt), and runs
 ninja with as many jobs as all the slots together. It accepts `--no-sync`,

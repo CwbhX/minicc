@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import runpy
 import select
+import shutil
 import subprocess
 import tempfile
 import types
@@ -244,6 +245,56 @@ class MirrorCapacity(unittest.TestCase):
                 self.assertEqual(run.call_args.args[0],
                                  ["ninja", "-C", config.build_dir] + expected)
         self.assertTrue((self.root / ".minicc" / "build.lock").exists())
+
+    @unittest.skipUnless(shutil.which("ninja"), "requires ninja")
+    def test_named_build_prepares_only_its_headers_and_skips_clean_sync(self):
+        build = self.root / "build"
+        (build / "build.ninja").write_text(
+            "rule emit\n  command = touch $out\n"
+            "build my$ header.pch: emit\nbuild unused.gch: emit\n"
+            "build obj: emit | my$ header.pch\nbuild bench: phony obj\n"
+            "build app: emit || unused.gch\n")
+        inputs = subprocess.run(["ninja", "-t", "inputs", "-E", "bench"],
+                                cwd=build, capture_output=True)
+        if inputs.returncode or inputs.stderr:
+            self.skipTest("requires ninja -t inputs -E")
+        self.init()
+        cfg = self.namespace["Config"](str(self.path))
+        args = types.SimpleNamespace(build_dir=None, no_pch=False, no_sync=False,
+                                     ninja_args=["--", "-j2", "bench"])
+        synced = []
+
+        def sync(_):
+            synced.append(sorted(p.name for p in build.glob("*.*ch")))
+
+        with mock.patch.dict(self.globals, load_config=lambda _: cfg, do_sync=sync), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as done:
+                self.namespace["cmd_build"](args)
+            self.assertEqual(done.exception.code, 0)
+            self.assertTrue((build / "obj").exists())
+            self.namespace["cmd_build"](args)
+            self.assertEqual(synced, [["my header.pch"]])
+            args.ninja_args = ["bench", "app"]
+            with self.assertRaises(SystemExit) as done:
+                self.namespace["cmd_build"](args)
+            self.assertEqual(done.exception.code, 0)
+            self.assertEqual(synced[-1], ["my header.pch", "unused.gch"])
+
+    @unittest.skipUnless(shutil.which("ccache"), "requires ccache")
+    def test_doctor_checks_pch_with_build_environment(self):
+        (self.root / "build" / "CMakeCache.txt").write_text(
+            "CMAKE_CXX_COMPILER_LAUNCHER:STRING=ccache\n")
+        (self.root / "build" / "compile_commands.json").write_text(
+            '[{"command":"clang++ -include-pch header.pch -c x.cpp"}]')
+        self.init(launcher="ccache")
+        cfg = self.namespace["Config"](str(self.path))
+        for flags, warnings in (("pch_defines", 1), ("time_macros", 0)):
+            cfg.extra_env["CCACHE_SLOPPINESS"] = flags
+            report = self.namespace["Report"]()
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.namespace["check_ccache_pch"](cfg, report)
+            self.assertEqual(report.warnings, warnings)
 
     def test_ccache_project_gets_sharing_defaults(self):
         status, output, _ = self.init(

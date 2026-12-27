@@ -1023,7 +1023,15 @@ def cmd_sync(args):
         do_sync(cfg, args.host)
 
 
-def pch_targets(build_dir, env):
+def pch_targets(build_dir, env, targets=()):
+    if targets:
+        # Ask Ninja for the transitive inputs, including implicit and
+        # order-only edges. Older Ninja versions lack inputs or -E.
+        r = subprocess.run(["ninja", "-C", build_dir, "-t", "inputs", "-E"]
+                           + targets, capture_output=True, text=True, env=env)
+        if r.returncode == 0 and not r.stderr:
+            return [p for p in r.stdout.splitlines()
+                    if p.endswith((".pch", ".gch"))]
     r = subprocess.run(["ninja", "-C", build_dir, "-t", "targets", "all"],
                        capture_output=True, text=True, env=env)
     out = []
@@ -1046,13 +1054,28 @@ def cmd_build(args):
         die("no build.ninja or Makefile in %s" % build)
     with build_queue(cfg, not getattr(args, "no_lock", False)):
         t0 = time.time()
+        # Never reinterpret tool modes or options that may take arguments.
+        targets = [a for a in rest if not re.fullmatch(r"-j[0-9]+", a)]
+        if ninja and not any(a.startswith("-") for a in targets):
+            if not args.no_sync:
+                # Probe inside the lock: a previous build may just have
+                # produced everything. Only an unambiguous clean result
+                # can bypass both the local PCH pass and the network.
+                probe = subprocess.run(["ninja", "-n"] + rest, cwd=build,
+                                       capture_output=True, env=env)
+                if (probe.returncode == 0 and not probe.stderr and
+                        probe.stdout.strip() == b"ninja: no work to do."):
+                    info("ninja: no work to do; skipping mirror sync.")
+                    return
+        else:
+            targets = []
         if ninja and not args.no_pch:
-            pchs = pch_targets(build, env)
+            pchs = pch_targets(build, env, targets)
             if pchs:
                 # The helpers compile against copies of the PCHs, so they
                 # are built (locally) and synced before anything else.
                 step("Building %d precompiled headers" % len(pchs))
-                run(["ninja", "-C", build] + pchs, env=env)
+                run(["ninja", "-C", build, "--"] + pchs, env=env)
         if not args.no_sync:
             step("Syncing to %s" % " ".join(h.ssh for h in cfg.helpers))
             do_sync(cfg)
@@ -1241,6 +1264,36 @@ def cmd_test(args):
 
 # ---------------------------------------------------------------- doctor
 
+def check_ccache_pch(cfg, rep):
+    """Check potential Clang PCH misses without relaxing cache correctness."""
+    launcher = cfg.launcher.split(";")[0]
+    if os.path.basename(launcher) != "ccache":
+        return
+    db = os.path.join(cfg.build_dir, "compile_commands.json")
+    try:
+        with open(db, errors="replace") as f:
+            if not any("-include-pch" in line for line in f):
+                return
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        rep.warn("cannot check PCH usage: %s" % e)
+        return
+    try:
+        r = subprocess.run([launcher, "--get-config", "sloppiness"],
+                           cwd=cfg.build_dir, env=cfg.full_env(),
+                           capture_output=True, text=True)
+    except OSError as e:
+        rep.warn("cannot check ccache PCH settings: %s" % e)
+        return
+    if r.returncode:
+        rep.warn("cannot read ccache sloppiness; check ccache -s")
+    elif "time_macros" not in re.split(r"[,\s]+", r.stdout):
+        rep.warn("Clang -include-pch calls may bypass ccache",
+                 "check ccache -s after a rebuild; review __TIME__ and "
+                 "__DATE__ users before allowing time_macros")
+
+
 def cmd_doctor(args):
     cfg = load_config(args)
     rep = Report()
@@ -1281,6 +1334,13 @@ def cmd_doctor(args):
                          "distcc -DCMAKE_CXX_COMPILER_LAUNCHER=distcc "
                          + tilde(b))
             elif is_ccache_launcher(launcher):
+                if len(cfg.roots) == 1 and not under(
+                        os.path.realpath(b), os.path.realpath(cfg.roots[0])):
+                    rep.warn("physical build directory is outside the source "
+                             "root; cache keys may include the worktree name",
+                             "compare ccache -s with matching in-tree build "
+                             "directories before moving any existing build")
+                check_ccache_pch(cfg, rep)
                 cp = cfg.extra_env.get("CCACHE_PREFIX")
                 if not cp:
                     rep.warn("the build uses ccache but CCACHE_PREFIX is not "
