@@ -255,7 +255,7 @@ class MirrorCapacity(unittest.TestCase):
                       text)
         self.assertIn("CCACHE_BASEDIR=%s" % self.root, text)
         self.assertIn("CCACHE_NOHASHDIR=1", text)
-        self.assertIn("CCACHE_HASHDIR=1", text)   # the comment
+        self.assertNotIn("\nCCACHE_HASHDIR=", text)
         config = self.namespace["Config"](str(self.path))
         self.assertEqual(config.env()["CCACHE_BASEDIR"], str(self.root))
         self.assertEqual(config.env()["CCACHE_NOHASHDIR"], "1")
@@ -316,6 +316,24 @@ class CcacheConfig(unittest.TestCase):
             env = self.config().env()
         self.assertNotIn("CCACHE_BASEDIR", env)
         self.assertNotIn("CCACHE_NOHASHDIR", env)
+
+    def test_adding_hashdir_to_existing_config_disables_nohashdir(self):
+        # Replacing the generated NOHASHDIR line by adding HASHDIR works,
+        # and full_env does not inherit the opposite shell variable either.
+        with mock.patch.dict(os.environ, self.clean_env(), clear=True):
+            cfg = self.config("CCACHE_NOHASHDIR=1\nCCACHE_HASHDIR=1\n")
+            env = cfg.env()
+            full = cfg.full_env()
+        self.assertIn("CCACHE_HASHDIR", env)
+        self.assertNotIn("CCACHE_NOHASHDIR", env)
+        self.assertEqual(full["CCACHE_HASHDIR"], "1")
+        self.assertNotIn("CCACHE_NOHASHDIR", full)
+        with mock.patch.dict(os.environ, dict(self.clean_env(),
+                                              CCACHE_HASHDIR="1"), clear=True):
+            cfg = self.config("CCACHE_NOHASHDIR=1\n")
+            full = cfg.full_env()
+        self.assertEqual(full["CCACHE_NOHASHDIR"], "1")
+        self.assertNotIn("CCACHE_HASHDIR", full)
 
     def test_multiple_roots_skip_basedir_but_keep_nohashdir(self):
         with mock.patch.dict(os.environ, self.clean_env(), clear=True):
@@ -419,6 +437,33 @@ with namespace["build_queue"](Config()):
                     entered.append(True)
             self.assertEqual(entered, [True])
             self.assertEqual(out.getvalue(), "")
+        finally:
+            os.close(fd)
+
+    def test_sync_queues_and_honors_no_lock(self):
+        helper = types.SimpleNamespace(ssh="remote-mac")
+        fake_distcc = self.root / "distcc"
+        fake_distcc.write_text("")
+        cfg = types.SimpleNamespace(
+            distcc=lambda: str(fake_distcc), helpers=[helper],
+            full_env=lambda: {"DISTCC_DIR": str(self.state)})
+        command = self.namespace["cmd_sync"]
+        done = subprocess.CompletedProcess([], 0)
+        args = types.SimpleNamespace(host=[], no_lock=False)
+        with mock.patch.dict(command.__globals__, load_config=lambda _: cfg), \
+                mock.patch.object(subprocess, "run", return_value=done) as run, \
+                contextlib.redirect_stdout(io.StringIO()):
+            command(args)
+        self.assertTrue(self.lock.exists())
+        self.assertEqual(run.call_args.args[0],
+                         [str(fake_distcc), "--mirror-sync"])
+        fd = self.hold_lock(4242)
+        try:
+            args.no_lock = True
+            with mock.patch.dict(command.__globals__, load_config=lambda _: cfg), \
+                    mock.patch.object(subprocess, "run", return_value=done), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                command(args)
         finally:
             os.close(fd)
 

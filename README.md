@@ -122,7 +122,7 @@ overrides are optional, and no Mac model selects a different policy.
 | **Separate preprocessor locks** | Local preprocessor slots (`--localslots_cpp`) have their own locks, so a job holding a remote slot isn't stuck waiting behind local compiles. |
 | **PCH generation stays local** | Jobs that build a PCH (`-x c++-header`, `-emit-pch`, ...) run on the client automatically. |
 | **Build queue** | `minicc build` and `minicc sync` take an exclusive lock in `$DISTCC_DIR`, so concurrent agents queue instead of racing ninja and the sync, splitting the slot pool or duplicating ccache misses. `--no-lock` skips the queue. |
-| **Shared ccache across directories** | When the build uses ccache, `minicc` defaults `CCACHE_BASEDIR` to the project root and `CCACHE_NOHASHDIR=1`, so identical compiles in different build directories or worktrees share cache hits. |
+| **Shared ccache across directories** | When the CMake compiler launcher is ccache, `minicc` defaults `CCACHE_BASEDIR` to the single project root and `CCACHE_NOHASHDIR=1`, so identical compiles in different build directories or worktrees share cache hits. |
 | **Optional pump mode** | `./configure --disable-pump-mode` now really skips the Python include server, so you can build without setuptools. |
 
 ## Results
@@ -247,10 +247,11 @@ into the project itself. `init` works out:
 - each Mac's logical core count and default slot count: detected cores + 2;
 - this Mac's address as the helper sees it;
 - other build directories to leave out of the sync;
-- whether the build uses ccache. If it does, `CCACHE_PREFIX` is set to
-  distcc, `CCACHE_BASEDIR` to the project root and `CCACHE_NOHASHDIR=1`, so
-  hits are shared across build directories and worktrees. Add
-  `CCACHE_HASHDIR=1` to the config to keep per-directory debug info; the
+- whether the build uses ccache. If the CMake launcher is ccache,
+  `CCACHE_PREFIX` is set to distcc, and for a single root `CCACHE_BASEDIR` to
+  the project root with `CCACHE_NOHASHDIR=1`, so hits are shared across build
+  directories and worktrees. Replace `CCACHE_NOHASHDIR=1` with
+  `CCACHE_HASHDIR=1` in the config to keep per-directory debug info; the
   cache then only hits within one directory in `-g` builds. If the build has
   no compiler launcher at all, `init` prints the `cmake` line that adds one.
 
@@ -355,7 +356,8 @@ mirror sync; in separate worktrees whose configs share that state directory
 they would split the slot pool and compile the same cache misses twice, and
 benchmarks run beside them measure contention. The queue lets one build use
 all slots at a time. While waiting, minicc prints the holder's pid.
-`--no-lock` skips the queue.
+`--no-lock` skips the queue. Other entry points (`mirror-build.sh`,
+`minicc run`) do not take the lock.
 
 For other build commands, use the same environment:
 

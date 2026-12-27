@@ -331,6 +331,11 @@ class Config:
         if self.rsh:
             e["DISTCC_MIRROR_RSH"] = self.rsh
         e.update(self.extra_env)
+        # ccache's boolean env vars cannot express false: if both forms are
+        # set, which wins depends on environ order.  HASHDIR (correct debug
+        # paths) wins over NOHASHDIR.
+        if "CCACHE_HASHDIR" in e:
+            e.pop("CCACHE_NOHASHDIR", None)
         if is_ccache_launcher(self.launcher):
             # Share ccache hits across build directories and worktrees:
             # relative paths hash the same, and (unless the build sets
@@ -346,8 +351,15 @@ class Config:
         return e
 
     def full_env(self):
+        env = self.env()
         e = dict(os.environ)
-        e.update(self.env())
+        e.update(env)
+        if "CCACHE_HASHDIR" in env:
+            e.pop("CCACHE_NOHASHDIR", None)
+        elif "CCACHE_NOHASHDIR" in env:
+            e.pop("CCACHE_HASHDIR", None)
+        elif "CCACHE_HASHDIR" in e and "CCACHE_NOHASHDIR" in e:
+            e.pop("CCACHE_NOHASHDIR", None)
         return e
 
 
@@ -849,12 +861,18 @@ def cmd_init(args):
     if env:
         lines += ["", "# Exported to the build:"]
         if is_ccache_launcher(launcher):
-            lines += [
-                "# CCACHE_BASEDIR and CCACHE_NOHASHDIR share ccache hits",
-                "# across build directories and worktrees.  Set",
-                "# CCACHE_HASHDIR=1 instead to keep per-directory debug",
-                "# info (cross-directory hits then miss in -g builds).",
-            ]
+            if "CCACHE_BASEDIR" in env:
+                lines += [
+                    "# CCACHE_BASEDIR shares ccache hits across build",
+                    "# directories and worktrees.",
+                ]
+            if "CCACHE_NOHASHDIR" in env:
+                lines += [
+                    "# CCACHE_NOHASHDIR shares hits across worktrees in -g",
+                    "# builds; replace it with CCACHE_HASHDIR=1 to keep",
+                    "# per-directory debug info (cross-directory hits then",
+                    "# miss in -g builds).",
+                ]
         lines += ["%s=%s" % (k, tilde(v) if re.match(r"^[\w@%+=:,./~-]*$",
                                                    tilde(v))
                              else shlex.quote(v)) for k, v in env.items()]
