@@ -337,13 +337,16 @@ class CcacheConfig(unittest.TestCase):
 
     def test_env_output_unsets_conflicting_hashdir(self):
         command = self.namespace["cmd_env"]
-        for shell, extra, expected in (
+        for shell, extra, unset, exported in (
                 ({"CCACHE_NOHASHDIR": "1"}, "CCACHE_HASHDIR=1\n",
-                 "unset CCACHE_NOHASHDIR"),
+                 "CCACHE_NOHASHDIR", "CCACHE_HASHDIR"),
                 ({"CCACHE_HASHDIR": "1"}, "CCACHE_NOHASHDIR=1\n",
-                 "unset CCACHE_HASHDIR"),
+                 "CCACHE_HASHDIR", "CCACHE_NOHASHDIR"),
                 ({"CCACHE_HASHDIR": "1", "CCACHE_NOHASHDIR": "1"}, "",
-                 "unset CCACHE_NOHASHDIR")):
+                 "CCACHE_NOHASHDIR", None),
+                ({"CCACHE_HASHDIR": "1", "CCACHE_NOHASHDIR": "1"},
+                 "CCACHE_NOHASHDIR=1\n", "CCACHE_HASHDIR",
+                 "CCACHE_NOHASHDIR")):
             with self.subTest(shell=shell, extra=extra):
                 with mock.patch.dict(os.environ,
                                      dict(self.clean_env(), **shell), clear=True):
@@ -354,10 +357,10 @@ class CcacheConfig(unittest.TestCase):
                             contextlib.redirect_stdout(out):
                         command(types.SimpleNamespace())
                 text = out.getvalue()
-                self.assertIn(expected, text)
-                if extra:
-                    key = extra.split("=", 1)[0]
-                    self.assertIn("export %s=" % key, text)
+                self.assertIn("unset %s" % unset, text)
+                self.assertNotIn("unset %s" % exported, text)
+                if exported:
+                    self.assertIn("export %s=" % exported, text)
 
     def test_multiple_roots_skip_basedir_but_keep_nohashdir(self):
         with mock.patch.dict(os.environ, self.clean_env(), clear=True):

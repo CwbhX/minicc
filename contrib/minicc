@@ -252,6 +252,24 @@ class Helper:
         return "%s:%d/%d,mirror" % (self.addr, self.port, self.jobs)
 
 
+def merge_env(base, updates):
+    """@p base updated with @p updates, resolving ccache's hash-dir env.
+
+    ccache's boolean env vars cannot express false, so if both forms are
+    set the winner depends on environ order.  Explicit updates win over
+    @p base; when both come from the same source, HASHDIR (correct debug
+    paths) wins over NOHASHDIR."""
+    e = dict(base)
+    e.update(updates)
+    if "CCACHE_HASHDIR" in updates:
+        e.pop("CCACHE_NOHASHDIR", None)
+    elif "CCACHE_NOHASHDIR" in updates:
+        e.pop("CCACHE_HASHDIR", None)
+    elif "CCACHE_HASHDIR" in e and "CCACHE_NOHASHDIR" in e:
+        e.pop("CCACHE_NOHASHDIR", None)
+    return e
+
+
 class Config:
     def __init__(self, path):
         self.path = path
@@ -351,16 +369,7 @@ class Config:
         return e
 
     def full_env(self):
-        env = self.env()
-        e = dict(os.environ)
-        e.update(env)
-        if "CCACHE_HASHDIR" in env:
-            e.pop("CCACHE_NOHASHDIR", None)
-        elif "CCACHE_NOHASHDIR" in env:
-            e.pop("CCACHE_HASHDIR", None)
-        elif "CCACHE_HASHDIR" in e and "CCACHE_NOHASHDIR" in e:
-            e.pop("CCACHE_NOHASHDIR", None)
-        return e
+        return merge_env(os.environ, self.env())
 
 
 def all_config_paths():
@@ -916,12 +925,10 @@ def cmd_show(args):
 def cmd_env(args):
     cfg = load_config(args)
     env = cfg.env()
-    merged = dict(os.environ)
-    merged.update(env)
-    if "CCACHE_HASHDIR" in merged and "CCACHE_NOHASHDIR" in os.environ:
-        print("unset CCACHE_NOHASHDIR")
-    elif "CCACHE_NOHASHDIR" in merged and "CCACHE_HASHDIR" in os.environ:
-        print("unset CCACHE_HASHDIR")
+    merged = merge_env(os.environ, env)
+    for key in ("CCACHE_HASHDIR", "CCACHE_NOHASHDIR"):
+        if key in os.environ and key not in merged:
+            print("unset %s" % key)
     for k, v in env.items():
         if k == "PATH":
             print('export PATH=%s:"$PATH"' % shlex.quote(cfg.bindir()))
